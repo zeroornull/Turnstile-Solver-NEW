@@ -78,14 +78,28 @@ def pick_proxy(proxy_support: bool) -> Optional[str]:
         return None
 
 
+async def _launch_camoufox(config: BrowserConfig):
+    """Start Camoufox with a software-GL Xvfb display.
+
+    ``headless=True`` makes Camoufox pass ``-headless`` to Firefox, whose
+    headless widget has no WebGL context at all (``canvas.getContext('webgl')``
+    is null). Cloudflare Turnstile treats a browser without WebGL as a bot and
+    fails the challenge with 600010. ``headless='virtual'`` starts Xvfb with
+    GLX/Mesa (llvmpipe) instead, so Firefox gets a real WebGL context and the
+    fingerprint Camoufox claims (e.g. Apple M1) is actually backed.
+    """
+    from camoufox.async_api import AsyncCamoufox
+
+    headless = 'virtual' if config.headless else False
+    driver = AsyncCamoufox(headless=headless, os='macos', i_know_what_im_doing=True)
+    browser = await driver.start()
+    return driver, browser
+
+
 async def launch_browser(config: BrowserConfig) -> Tuple[object, object]:
     if config.browser_type == 'camoufox':
         try:
-            from camoufox.async_api import AsyncCamoufox
-            driver = AsyncCamoufox(headless=config.headless, os='macos',
-                                   i_know_what_im_doing=True)
-            browser = await driver.start()
-            return driver, browser
+            return await _launch_camoufox(config)
         except Exception as e:
             logger.warning(f"camoufox unavailable ({e}), falling back to chromium")
             config.browser_type = 'chromium'
@@ -124,6 +138,14 @@ def context_options(config: BrowserConfig, proxy: Optional[str]) -> dict:
 
 
 async def close_browser(driver, browser, debug: bool = False) -> None:
+    """Close the browser and fully release the driver / display it started.
+
+    AsyncCamoufox (like Playwright's own context manager) owns the playwright
+    connection driver and the Xvfb display. It only tears them down through
+    __aexit__: it has no stop() method, so the old code leaked one driver
+    process (and Xvfb) per solve task, which is what grew the pod until the
+    4Gi limit OOMKilled it.
+    """
     try:
         if browser:
             await browser.close()
@@ -131,8 +153,10 @@ async def close_browser(driver, browser, debug: bool = False) -> None:
         if debug:
             logger.debug(f"Browser close error: {e}")
     try:
-        if driver and hasattr(driver, 'stop'):
+        if driver is not None and hasattr(driver, '__aexit__'):
+            await driver.__aexit__(None, None, None)
+        elif driver is not None and hasattr(driver, 'stop'):
             await driver.stop()
     except Exception as e:
         if debug:
-            logger.debug(f"Driver stop error: {e}")
+            logger.debug(f"Driver teardown error: {e}")

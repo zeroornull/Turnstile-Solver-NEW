@@ -149,22 +149,32 @@ async def _periodic_cleanup() -> None:
 
 
 async def _turnstile_job(page, url: str, sitekey: str,
-                         action: Optional[str], cdata: Optional[str]) -> Optional[dict]:
-    token, method = await turnstile_solver.solve(page, url, sitekey, action, cdata)
-    if not token:
-        return None
-    return {'token': token, 'method': method}
+                         action: Optional[str], cdata: Optional[str]) -> dict:
+    result = await turnstile_solver.solve_detailed(page, url, sitekey, action, cdata)
+    if not result.token:
+        err = result.error
+        return {
+            'ok': False,
+            'errorCode': 'ERROR_CAPTCHA_UNSOLVABLE',
+            'errorDescription': err.detail if err else 'Turnstile challenge could not be solved',
+            'turnstileErrorCode': err.code if err else '',
+        }
+    return {'ok': True, 'token': result.token, 'method': result.method}
 
 
-async def _cf_clearance_job(page, url: str, proxy: Optional[str], timeout_s: int) -> Optional[dict]:
+async def _cf_clearance_job(page, url: str, proxy: Optional[str], timeout_s: int) -> dict:
     bundle = await cf_clearance_solver.solve(page, url, timeout_s)
     if not bundle.get('cf_clearance'):
-        return None
+        return {
+            'ok': False,
+            'errorCode': 'ERROR_CAPTCHA_UNSOLVABLE',
+            'errorDescription': bundle.get('error') or 'cf_clearance was not set (challenge unsolved)',
+        }
     bundle['proxy'] = proxy
-    return bundle
+    return {'ok': True, **bundle}
 
 
-async def _run_solve(task_id: str, job: Callable[..., Awaitable[Optional[dict]]],
+async def _run_solve(task_id: str, job: Callable[..., Awaitable[dict]],
                      config: BrowserConfig, semaphore: asyncio.Semaphore,
                      proxy: Optional[str]) -> None:
     async with semaphore:
@@ -180,10 +190,15 @@ async def _run_solve(task_id: str, job: Callable[..., Awaitable[Optional[dict]]]
             result = await job(page)
             elapsed = round(time.time() - start, 3)
 
-            if result is None:
-                TASKS[task_id].update(status='fail', elapsed=elapsed)
-                logger.error(f"CAPTCHA_FAIL in {elapsed}s")
+            if not result or not result.get('ok'):
+                detail = (result or {}).get('errorDescription', 'Workers could not solve the Captcha')
+                code = (result or {}).get('errorCode', 'ERROR_CAPTCHA_UNSOLVABLE')
+                TASKS[task_id].update(status='fail', elapsed=elapsed,
+                                      errorCode=code, errorDescription=detail,
+                                      turnstileErrorCode=(result or {}).get('turnstileErrorCode', ''))
+                logger.error(f"CAPTCHA_FAIL in {elapsed}s: {detail}")
             else:
+                result.pop('ok', None)
                 result['elapsed_time'] = elapsed
                 TASKS[task_id].update(status='ready', result=result)
                 logger.success(
@@ -191,7 +206,9 @@ async def _run_solve(task_id: str, job: Callable[..., Awaitable[Optional[dict]]]
                     f"{COLORS['RESET']} in {COLORS['GREEN']}{elapsed}{COLORS['RESET']}s"
                 )
         except Exception as e:
-            TASKS[task_id].update(status='fail', elapsed=round(time.time() - start, 3))
+            TASKS[task_id].update(status='fail', elapsed=round(time.time() - start, 3),
+                                  errorCode='ERROR_CAPTCHA_UNSOLVABLE',
+                                  errorDescription=f'Solver exception: {e}')
             logger.error(f"Solve error: {e}")
         finally:
             if context:
@@ -202,7 +219,7 @@ async def _run_solve(task_id: str, job: Callable[..., Awaitable[Optional[dict]]]
             await close_browser(driver, browser, config.debug)
 
 
-def create_app(config: BrowserConfig, threads: int = 4) -> Quart:
+def create_app(config: BrowserConfig, threads: int = 2) -> Quart:
     app = Quart(__name__)
     semaphore = asyncio.Semaphore(threads)
 
@@ -214,7 +231,7 @@ def create_app(config: BrowserConfig, threads: int = 4) -> Quart:
         asyncio.create_task(_periodic_cleanup())
         logger.info(
             f"Ready: {config.browser_type}, "
-            f"headless={'new' if config.headless else 'off (--no-headless)'}, "
+            f"headless={'virtual-display' if config.headless else 'off (--no-headless)'}, "
             f"max concurrent={threads}"
         )
 
@@ -274,11 +291,21 @@ def create_app(config: BrowserConfig, threads: int = 4) -> Quart:
             return jsonify({"status": "processing"}), 200
 
         if task['status'] == 'fail':
-            return jsonify({
+            # errorDescription carries the real detail (Turnstile code, which
+            # strategies were tried); 'error' mirrors it because some callers
+            # (metapi's readError) only read error/message.
+            description = task.get('errorDescription') or 'Workers could not solve the Captcha'
+            payload = {
+                "status": "error",
                 "errorId": 1,
-                "errorCode": "ERROR_CAPTCHA_UNSOLVABLE",
-                "errorDescription": "Workers could not solve the Captcha",
-            }), 200
+                "errorCode": task.get('errorCode', 'ERROR_CAPTCHA_UNSOLVABLE'),
+                "error": description,
+                "errorDescription": description,
+                "elapsed": task.get('elapsed'),
+            }
+            if task.get('turnstileErrorCode'):
+                payload["turnstileErrorCode"] = task['turnstileErrorCode']
+            return jsonify(payload), 200
 
         result = task['result']
         if task['type'] == 'turnstile':
@@ -303,7 +330,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--debug', action='store_true', help='Debug logging')
     parser.add_argument('--browser_type', type=str, default='camoufox',
                         help='camoufox (default, anti-detect), chromium, chrome, msedge')
-    parser.add_argument('--thread', type=int, default=4, help='Max concurrent solves')
+    parser.add_argument('--thread', type=int, default=2,
+                        help='Max concurrent solves (each solve is a full Camoufox + Xvfb)')
     parser.add_argument('--proxy', action='store_true', help='Use proxies.txt')
     parser.add_argument('--host', type=str, default='0.0.0.0')
     parser.add_argument('--port', type=str, default='5072')

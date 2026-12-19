@@ -1,5 +1,10 @@
 quart
 patchright
-camoufox
+# Pinned: camoufox 0.5.9 ships Firefox 158.0.1-beta.41, the build validated with
+# headless='virtual' (Xvfb + software GL -> real WebGL). Newer disguised
+# releases (camoucat 0.5.11/0.5.12, Firefox 159 beta) hung at launch under the
+# virtual display in our container tests; revisit deliberately, not via a
+# floating dependency.
+camoufox==0.5.9
 rich
 psutil
