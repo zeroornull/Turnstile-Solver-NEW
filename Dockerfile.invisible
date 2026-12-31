@@ -1,0 +1,17 @@
+FROM mcr.microsoft.com/playwright/python:v1.56.0-noble
+
+ENV HOME=/root \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN python -m pip install --no-cache-dir --disable-pip-version-check \
+        invisible-playwright==79.67.0 pillow==13.0.0 \
+    && python -m invisible_playwright fetch
+
+WORKDIR /app
+COPY invisible_solver.py /app/invisible_solver.py
+COPY entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+
+EXPOSE 5072
+CMD ["bash", "/app/entrypoint.sh"]
